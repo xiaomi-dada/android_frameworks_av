@@ -1051,6 +1051,9 @@ void AudioPolicyManager::setPhoneState(audio_mode_t state)
         ALOGW("setPhoneState() invalid or same state %d", state);
         return;
     }
+    if (state == AUDIO_MODE_NORMAL) {
+        mPreemptedVoipSessions.clear();
+    }
     /// Opens: can these line be executed after the switch of volume curves???
     if (isStateInCall(oldState)) {
         ALOGV("setPhoneState() in call state management: new state is %d", state);
@@ -1792,9 +1795,32 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
             return NAME_NOT_FOUND;
         } else {
             // Close outputs on this profile, if available, to free resources for this request
+            const bool isVoip = (profile->getFlags() & AUDIO_OUTPUT_FLAG_VOIP_RX) != 0;
+            const bool wasPreempted = isVoip && mPreemptedVoipSessions.count(session) != 0;
             for (int i = 0; i < mOutputs.size() && !profile->canOpenNewIo(); i++) {
                 const auto desc = mOutputs.valueAt(i);
                 if (desc->mProfile == profile) {
+                    // Every PCM track on the voice call stream is steered to the VoIP output,
+                    // and unlike tracks that asked for a direct output, those tracks reconnect
+                    // when their output is closed. Two of them taking the output from each
+                    // other would close it over and over, and the call would lose its audio.
+                    // So an active VoIP output, which carries the call, is never taken: a sound
+                    // that starts during the call, such as the in-call notification tone or an
+                    // app's own call tones, falls back to a mixed output on the same device.
+                    // A track that has already lost the VoIP output does not take it back.
+                    if (isVoip && (wasPreempted || desc->isActive())) {
+                        ALOGV("%s keeping VoIP output %d for session %d, active %d",
+                              __func__, desc->mIoHandle, session, desc->isActive());
+                        continue;
+                    }
+                    if (isVoip) {
+                        if (mPreemptedVoipSessions.size() >= kMaxPreemptedVoipSessions) {
+                            mPreemptedVoipSessions.clear();
+                        }
+                        for (const auto& client : desc->clientsList()) {
+                            mPreemptedVoipSessions.insert(client->session());
+                        }
+                    }
                     ALOGV("%s closeOutput %d to prioritize session %d on profile %s", __func__,
                           desc->mIoHandle, session, profile->getName().c_str());
                     closeOutput(desc->mIoHandle);
@@ -1847,6 +1873,9 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
     }
     outputDesc->mDirectOpenCount = 1;
     outputDesc->mDirectClientSession = session;
+    if ((flags & AUDIO_OUTPUT_FLAG_VOIP_RX) != 0) {
+        mPreemptedVoipSessions.erase(session);
+    }
 
     addOutput(*output, outputDesc);
     // The version check is essentially to avoid making this call in the case of the HIDL HAL.
@@ -2916,6 +2945,10 @@ status_t AudioPolicyManager::stopOutput(audio_port_handle_t portId)
         return status;
     }
 
+    if ((outputDesc->mFlags & AUDIO_OUTPUT_FLAG_VOIP_RX) != 0 && !outputDesc->isActive()) {
+        moveCallToVoipOutput(outputDesc);
+    }
+
     if (outputDesc->devices().size() == 1) {
         sp<PreferredMixerAttributesInfo> info = getPreferredMixerAttributesInfo(
                 outputDesc->devices()[0]->getId(), client->strategy());
@@ -2934,6 +2967,41 @@ status_t AudioPolicyManager::stopOutput(audio_port_handle_t portId)
         }
     }
     return status;
+}
+
+void AudioPolicyManager::moveCallToVoipOutput(const sp<SwAudioOutputDescriptor>& voipOutput)
+{
+    // A call track that started while another track held the VoIP output plays on a mixed
+    // output, without the processing the VoIP output gets. Now that the VoIP output is idle,
+    // let one such track reconnect, so that it takes the output back.
+    for (size_t i = 0; i < mOutputs.size(); i++) {
+        const sp<SwAudioOutputDescriptor> desc = mOutputs.valueAt(i);
+        if (desc == voipOutput || desc->isDuplicated() ||
+                (desc->mFlags & (AUDIO_OUTPUT_FLAG_DIRECT | AUDIO_OUTPUT_FLAG_VOIP_RX)) != 0) {
+            continue;
+        }
+        bool devicesSupported = !desc->devices().isEmpty();
+        for (const auto& device : desc->devices()) {
+            devicesSupported = devicesSupported && voipOutput->mProfile->supportsDevice(device);
+        }
+        if (!devicesSupported) {
+            continue;
+        }
+        for (const auto& client : desc->clientsList(true /*activeOnly*/)) {
+            if (client->stream() != AUDIO_STREAM_VOICE_CALL ||
+                    client->attributes().content_type != AUDIO_CONTENT_TYPE_SPEECH ||
+                    !audio_is_linear_pcm(client->config().format) ||
+                    (client->flags() & AUDIO_OUTPUT_FLAG_MMAP_NOIRQ) != 0 ||
+                    client->hasPreferredDevice()) {
+                continue;
+            }
+            ALOGV("%s moving session %d from output %d to VoIP output %d", __func__,
+                  client->session(), desc->mIoHandle, voipOutput->mIoHandle);
+            mPreemptedVoipSessions.erase(client->session());
+            mpClientInterface->invalidateTracks({client->portId()});
+            return;
+        }
+    }
 }
 
 status_t AudioPolicyManager::stopSource(const sp<SwAudioOutputDescriptor>& outputDesc,
