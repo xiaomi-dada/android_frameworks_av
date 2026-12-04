@@ -793,6 +793,13 @@ protected:
         // close an output and its companion duplicating output.
         void closeOutput(audio_io_handle_t output);
 
+        /**
+         * @brief Reconnect a call track that plays on a mixed output because another track
+         *        held the VoIP output, once that output is idle.
+         * @param voipOutput the VoIP output that became idle
+         */
+        void moveCallToVoipOutput(const sp<SwAudioOutputDescriptor>& voipOutput);
+
         // close an input.
         void closeInput(audio_io_handle_t input);
 
@@ -1102,6 +1109,9 @@ protected:
         // copy of mOutputs before setDeviceConnectionState() opens new outputs
         // reset to mOutputs when updateDevicesAndOutputs() is called.
         SwAudioOutputCollection mPreviousOutputs;
+        // Sessions whose VoIP output was closed for another session's track
+        std::set<audio_session_t> mPreemptedVoipSessions;
+        static constexpr size_t kMaxPreemptedVoipSessions = 32;
         AudioInputCollection mInputs;     // list of input descriptors
 
         DeviceVector  mAvailableOutputDevices; // all available output devices
